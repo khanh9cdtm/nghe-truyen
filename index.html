@@ -149,6 +149,9 @@
   <input id="cfgKey" type="password" autocomplete="off" placeholder="AIza…">
   <label for="cfgFolder">Link (hoặc ID) thư mục gốc trên Google Drive</label>
   <input id="cfgFolder" type="text" autocomplete="off" placeholder="https://drive.google.com/drive/folders/…">
+  <label for="cfgSync">Link đồng bộ (Apps Script) — chỉ cần nhập một lần trên một máy</label>
+  <input id="cfgSync" type="text" autocomplete="off" placeholder="https://script.google.com/macros/s/…/exec">
+  <div class="hint" id="syncState" style="margin-top:6px"></div>
   <label for="cfgSpeed">Tốc độ mặc định</label>
   <select id="cfgSpeed" class="book" style="max-width:none;width:100%"></select>
   <div class="hint" style="margin-top:6px">Áp dụng mỗi khi mở trang. Nút tốc độ trên trình phát chỉ đổi tạm thời.</div>
@@ -255,6 +258,8 @@ function toBook(id, name, children){
 }
 async function loadLibrary(){
   const root = await listChildren(cfg.key, cfg.folder);
+  const link = root.find(f => f.name === SYNC_LINK_FILE);
+  syncLinkFileId = link ? link.id : '';
   const books = [];
   const direct = toBook(cfg.folder, 'Truyện', root);
   if (direct.files.length) books.push(direct);
@@ -275,6 +280,94 @@ let cur = null;             // { book, file }
 let pendingSeek = null;     // { frac } hoặc { pos }
 let sleepAt = 0, sleepEndOfTap = false, sleepTimer = null;
 let lastSave = 0;
+
+/* ================== Đồng bộ giữa các máy ================== */
+// Ghi qua Google Apps Script của chính bạn; link script nằm trong file dong_bo.txt ở thư mục gốc,
+// nên máy nào mở trang với đúng API key + thư mục đều tự đồng bộ.
+const SYNC_LINK_FILE = 'dong_bo.txt';
+let syncLinkFileId = '';
+let dirty = LS.get('nt_dirty', {});      // id tập -> 1 (chưa gửi lên)
+let lastDirty = LS.get('nt_last_dirty', false);
+let lastPush = 0, lastPull = 0, pushing = false;
+const tsKey = id => 'nt_ts_' + id;
+function setPos(id, val){            // val: số giây | 'done' | 0 (xóa)
+  const old = LS.get(posKey(id), null);
+  if (val === 0 ? old === null : old === val) return;   // không đổi thì không đóng dấu thời gian mới
+  if (val === 0) LS.del(posKey(id)); else LS.set(posKey(id), val);
+  LS.set(tsKey(id), Date.now());
+  dirty[id] = 1; LS.set('nt_dirty', dirty);
+}
+function setLast(bookId, fileId){
+  LS.set('nt_last', { bookId, fileId, t: Date.now() });
+  lastDirty = true; LS.set('nt_last_dirty', true);
+}
+function syncOn(){ return !!(cfg.sync && /^https:\/\/script\.google(usercontent)?\.com\//.test(cfg.sync)); }
+function buildPayload(){
+  const pos = {};
+  for (const id in dirty){
+    const p = LS.get(posKey(id), null);
+    pos[id] = { p: p === 'done' ? -1 : (p || 0), d: LS.get(durKey(id), 0), t: LS.get(tsKey(id), Date.now()) };
+  }
+  const body = { action: 'save', pos };
+  if (lastDirty){ const l = LS.get('nt_last', null); if (l) body.last = l; }
+  return body;
+}
+async function push(keepalive){
+  if (!syncOn() || pushing) return;
+  if (!Object.keys(dirty).length && !lastDirty) return;
+  const body = buildPayload(), sent = Object.keys(body.pos), sentLast = !!body.last;
+  lastPush = Date.now(); pushing = true;
+  try {
+    const r = await fetch(cfg.sync, { method: 'POST', body: JSON.stringify(body), keepalive: !!keepalive });
+    const j = await r.json();
+    if (j && j.ok){
+      for (const id of sent){ if (LS.get(tsKey(id), 0) <= body.pos[id].t) delete dirty[id]; }
+      LS.set('nt_dirty', dirty);
+      if (sentLast){ const l = LS.get('nt_last', null); if (!l || l.t <= body.last.t){ lastDirty = false; LS.set('nt_last_dirty', false); } }
+    }
+  } catch(e){ /* mất mạng: giữ lại, gửi lần sau */ }
+  finally { pushing = false; }
+}
+async function pull(){
+  if (!syncOn()) return;
+  lastPull = Date.now();
+  let j;
+  try { const r = await fetch(cfg.sync); j = await r.json(); } catch(e){ return; }
+  if (!j || j.error) return;
+  let changed = false;
+  const pos = j.pos || {};
+  for (const id in pos){
+    const v = pos[id];
+    if (!v || !(v.t > LS.get(tsKey(id), 0))) continue;
+    if (cur && cur.file.id === id && !audio.paused) continue;   // đang nghe tập này ở máy này
+    if (v.p === -1) LS.set(posKey(id), 'done');
+    else if (!v.p) LS.del(posKey(id));
+    else LS.set(posKey(id), v.p);
+    if (v.d) LS.set(durKey(id), v.d);
+    LS.set(tsKey(id), v.t); delete dirty[id]; changed = true;
+    // tập này đang mở (tạm dừng) ở máy này: nhảy tới vị trí mới từ máy kia
+    if (cur && cur.file.id === id && v.p > 0){ try { audio.currentTime = v.p; } catch(e){} updatePlayer(); }
+  }
+  LS.set('nt_dirty', dirty);
+  const ll = LS.get('nt_last', null);
+  if (j.last && (!ll || !(ll.t >= j.last.t))){
+    LS.set('nt_last', j.last); lastDirty = false; LS.set('nt_last_dirty', false); changed = true;
+  }
+  if (changed){ renderList(); renderResume(); }
+}
+async function discoverSync(){
+  // Đọc link đồng bộ từ dong_bo.txt trong thư mục Drive (chỉ cần API key)
+  if (!syncLinkFileId) return;
+  try {
+    const r = await fetch(mediaUrl(syncLinkFileId));
+    if (!r.ok) return;
+    const url = (await r.text()).trim();
+    if (/^https:\/\/script\.google\.com\//.test(url) && url !== cfg.sync){
+      cfg.sync = url; LS.set('nt_cfg', cfg);
+    }
+  } catch(e){}
+}
+async function syncStart(){ await discoverSync(); await pull(); push(); }
 const audio = $('audio');
 const SPEEDS = [0.8, 1.0, 1.15, 1.25, 1.4, 1.5, 1.75, 2.0];
 // Tốc độ mặc định (lưu trong Cài đặt); nút tốc độ trên trình phát chỉ đổi tạm thời
@@ -346,7 +439,7 @@ function playFile(b, f, opts){
   savePos();
   cur = { book: b, file: f };
   book = b; $('bookSel').value = b.id; LS.set('nt_book', b.id);
-  LS.set('nt_last', { bookId: b.id, fileId: f.id });
+  setLast(b.id, f.id);
   pendingSeek = null;
   if (opts.frac != null) pendingSeek = { frac: opts.frac };
   else {
@@ -372,7 +465,7 @@ function applyPendingSeek(){
 function savePos(){
   if (!cur || audio.ended || !isFinite(audio.currentTime) || audio.currentTime < 1) return;
   if (LS.get(posKey(cur.file.id), null) === 'done' && audio.currentTime < 5) return;
-  LS.set(posKey(cur.file.id), Math.floor(audio.currentTime));
+  setPos(cur.file.id, Math.floor(audio.currentTime));
   if (isFinite(audio.duration) && audio.duration > 0) LS.set(durKey(cur.file.id), Math.floor(audio.duration));
 }
 function neighbor(dir){
@@ -442,15 +535,16 @@ audio.addEventListener('canplay', applyPendingSeek);
 audio.addEventListener('timeupdate', () => {
   updatePlayer(); checkSleep();
   if (Date.now() - lastSave > 5000){ lastSave = Date.now(); savePos(); }
+  if (Date.now() - lastPush > 60000) push();
 });
 audio.addEventListener('play', () => { updatePlayer(); renderResume(); });
-audio.addEventListener('pause', () => { savePos(); updatePlayer(); renderList(); renderResume(); });
+audio.addEventListener('pause', () => { savePos(); push(); updatePlayer(); renderList(); renderResume(); });
 audio.addEventListener('ended', () => {
   if (!cur) return;
-  LS.set(posKey(cur.file.id), 'done');
+  setPos(cur.file.id, 'done'); push();
   if (sleepEndOfTap){ setSleep(0); renderList(); toast('Đã tắt sau khi hết tập'); return; }
   const nx = neighbor(1);
-  if (nx){ if (LS.get(posKey(nx.id), null) === 'done') LS.del(posKey(nx.id)); playFile(cur.book, nx, {}); }
+  if (nx){ if (LS.get(posKey(nx.id), null) === 'done') setPos(nx.id, 0); playFile(cur.book, nx, {}); }
   else { renderList(); toast('Đã hết tập cuối'); }
 });
 audio.addEventListener('error', () => {
@@ -459,8 +553,11 @@ audio.addEventListener('error', () => {
   $('bPlay').textContent = '▶︎';
 });
 audio.addEventListener('waiting', () => { if (cur) $('pSub').textContent = 'Đang tải…'; });
-document.addEventListener('visibilitychange', () => { if (document.hidden) savePos(); else checkSleep(); });
-window.addEventListener('pagehide', savePos);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden){ savePos(); push(true); }
+  else { checkSleep(); if (Date.now() - lastPull > 10000) pull(); }
+});
+window.addEventListener('pagehide', () => { savePos(); push(true); });
 
 $('bPlay').onclick = () => {
   if (!cur){ const l = LS.get('nt_last', null); if (l) $('btnResume').click(); return; }
@@ -534,7 +631,7 @@ $('list').onclick = e => {
   const li = e.target.closest('li'); if (!li || !book) return;
   const f = book.files.find(x => x.id === li.dataset.id);
   if (f){
-    if (LS.get(posKey(f.id), null) === 'done') LS.del(posKey(f.id));
+    if (LS.get(posKey(f.id), null) === 'done') setPos(f.id, 0);
     playFile(book, f, {});
   }
 };
@@ -547,6 +644,8 @@ $('bookSel').onchange = () => {
 $('btnSettings').onclick = () => {
   $('cfgKey').value = cfg.key || '';
   $('cfgFolder').value = cfg.folder || '';
+  $('cfgSync').value = cfg.sync || '';
+  $('syncState').textContent = syncOn() ? 'Đang bật đồng bộ.' : 'Chưa bật đồng bộ (không bắt buộc).';
   $('cfgMsg').textContent = '';
   $('cfgSpeed').innerHTML = SPEEDS.map(v => `<option value="${v}"${v === defaultSpeed ? ' selected' : ''}>${speedText(v)}</option>`).join('');
   $('dlgSettings').showModal();
@@ -567,6 +666,7 @@ async function doLoad(msgEl){
     const total = books.reduce((s, x) => s + x.files.length, 0);
     msgEl.innerHTML = `Đã tải: <b>${books.length}</b> truyện, <b>${total}</b> tập.`;
     render();
+    syncStart();
     return true;
   } catch(err){
     let hint = '';
@@ -580,8 +680,28 @@ $('cfgSave').onclick = async () => {
   const key = $('cfgKey').value.trim();
   const folder = folderIdFrom($('cfgFolder').value);
   if (!key || !folder){ $('cfgMsg').innerHTML = '<span class="err">Cần nhập API key và link thư mục hợp lệ.</span>'; return; }
-  cfg = { key, folder }; LS.set('nt_cfg', cfg);
-  if (await doLoad($('cfgMsg'))) setTimeout(() => $('dlgSettings').close(), 900);
+  const sync = $('cfgSync').value.trim();
+  const newSync = sync && sync !== cfg.sync;
+  if (sync && !/^https:\/\/script\.google\.com\/macros\/s\/[^/]+\/exec/.test(sync)){
+    $('cfgMsg').innerHTML = '<span class="err">Link đồng bộ phải có dạng https://script.google.com/macros/s/…/exec</span>'; return;
+  }
+  cfg = { key, folder, sync }; LS.set('nt_cfg', cfg);
+  if (!(await doLoad($('cfgMsg')))) return;
+  if (newSync){
+    $('cfgMsg').innerHTML += '<br>Đang cài đặt đồng bộ…';
+    try {
+      const r = await fetch(sync, { method: 'POST', body: JSON.stringify({ action: 'setup', folder, url: sync }) });
+      const j = await r.json();
+      if (!j.ok) throw new Error(j.error || 'không rõ');
+      $('cfgMsg').innerHTML = 'Đã bật đồng bộ. Các máy khác sẽ tự nhận khi mở trang.';
+      for (const k of Object.keys(localStorage)) if (k.startsWith('nt_pos_')) dirty[k.slice(7)] = 1;
+      LS.set('nt_dirty', dirty); lastDirty = true;
+      await pull(); await push();
+    } catch(err){
+      $('cfgMsg').innerHTML = `<span class="err">Không cài được đồng bộ: ${esc(err.message)}</span>`; return;
+    }
+  }
+  setTimeout(() => $('dlgSettings').close(), 1200);
 };
 $('cfgReload').onclick = () => doLoad($('cfgMsg'));
 
@@ -592,11 +712,13 @@ if (cfg.key && cfg.folder){
   else {
     // Tự kiểm tra Drive mỗi lần mở trang để nhận thư mục / file mới
     const before = JSON.stringify(books.map(b => [b.id, b.name, b.files.length]));
+    if (syncOn()) pull();
     loadLibrary().then(b => {
       if (!b.length) return;
       const after = JSON.stringify(b.map(x => [x.id, x.name, x.files.length]));
       books = b; LS.set('nt_lib', books);
       if (after !== before){ render(); toast('Đã cập nhật danh sách từ Google Drive'); }
+      syncStart();
     }).catch(() => {});
   }
 }

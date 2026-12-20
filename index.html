@@ -145,6 +145,9 @@
   <input id="cfgKey" type="password" autocomplete="off" placeholder="AIza…">
   <label for="cfgFolder">Link (hoặc ID) thư mục gốc trên Google Drive</label>
   <input id="cfgFolder" type="text" autocomplete="off" placeholder="https://drive.google.com/drive/folders/…">
+  <label for="cfgSpeed">Tốc độ mặc định</label>
+  <select id="cfgSpeed" class="book" style="max-width:none;width:100%"></select>
+  <div class="hint" style="margin-top:6px">Áp dụng mỗi khi mở trang. Nút tốc độ trên trình phát chỉ đổi tạm thời.</div>
   <div id="cfgMsg" class="hint"></div>
   <div class="row" style="margin-top:14px;justify-content:flex-end;flex-wrap:wrap">
     <button class="btn ghost" id="cfgClose">Đóng</button>
@@ -269,8 +272,12 @@ let pendingSeek = null;     // { frac } hoặc { pos }
 let sleepAt = 0, sleepEndOfTap = false, sleepTimer = null;
 let lastSave = 0;
 const audio = $('audio');
-const SPEEDS = [0.8, 1.0, 1.15, 1.25, 1.5, 1.75, 2.0];
-let speed = LS.get('nt_speed', 1.0);
+const SPEEDS = [0.8, 1.0, 1.15, 1.25, 1.4, 1.5, 1.75, 2.0];
+// Tốc độ mặc định (lưu trong Cài đặt); nút tốc độ trên trình phát chỉ đổi tạm thời
+let defaultSpeed = LS.get('nt_speed_default', LS.get('nt_speed', 1.0));
+if (SPEEDS.indexOf(defaultSpeed) < 0) defaultSpeed = 1.0;
+let speed = defaultSpeed;
+const speedText = v => String(+v.toFixed(2)) + '×';
 
 const posKey = id => 'nt_pos_' + id;
 const durKey = id => 'nt_dur_' + id;
@@ -471,11 +478,14 @@ $('seek').addEventListener('change', () => {
 });
 $('bSpeed').onclick = () => {
   const i = SPEEDS.indexOf(speed);
-  speed = SPEEDS[(i + 1) % SPEEDS.length];
-  audio.playbackRate = speed; LS.set('nt_speed', speed);
-  $('bSpeed').textContent = String(+speed.toFixed(2)) + '×';
+  setSpeed(SPEEDS[(i + 1) % SPEEDS.length]);
 };
-$('bSpeed').textContent = String(+speed.toFixed(2)) + '×';
+function setSpeed(v){
+  speed = v; audio.playbackRate = speed;
+  $('bSpeed').textContent = speedText(speed);
+  $('bSpeed').classList.toggle('on', speed !== defaultSpeed);
+}
+setSpeed(speed);
 $('bChap').onclick = () => {
   if (!cur) return;
   $('chapIn').value = chapterAt(cur.file, audio.currentTime, audio.duration);
@@ -534,9 +544,16 @@ $('btnSettings').onclick = () => {
   $('cfgKey').value = cfg.key || '';
   $('cfgFolder').value = cfg.folder || '';
   $('cfgMsg').textContent = '';
+  $('cfgSpeed').innerHTML = SPEEDS.map(v => `<option value="${v}"${v === defaultSpeed ? ' selected' : ''}>${speedText(v)}</option>`).join('');
   $('dlgSettings').showModal();
 };
 $('cfgClose').onclick = () => $('dlgSettings').close();
+$('cfgSpeed').onchange = () => {
+  defaultSpeed = +$('cfgSpeed').value;
+  LS.set('nt_speed_default', defaultSpeed);
+  setSpeed(defaultSpeed);
+  toast('Tốc độ mặc định: ' + speedText(defaultSpeed));
+};
 async function doLoad(msgEl){
   msgEl.innerHTML = 'Đang đọc thư mục Google Drive…';
   try {

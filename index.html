@@ -28,6 +28,10 @@
   .icon-btn{background:var(--card);border:1px solid var(--line);border-radius:12px;
     width:42px;height:42px;display:grid;place-items:center;cursor:pointer;font-size:19px}
   select.book{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:9px 10px;max-width:58%}
+  select.booksel{display:block;width:100%;max-width:none;margin:0 0 12px;padding:12px 14px;font-size:17px;font-weight:600;
+    -webkit-appearance:none;appearance:none;padding-right:40px;
+    background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),linear-gradient(135deg,var(--muted) 50%,transparent 50%);
+    background-position:calc(100% - 22px) 52%,calc(100% - 16px) 52%;background-size:6px 6px,6px 6px;background-repeat:no-repeat}
   .card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px;margin-bottom:12px}
   .card h2{font-size:14px;font-weight:600;color:var(--muted);margin:0 0 10px;text-transform:uppercase;letter-spacing:.04em}
   .row{display:flex;gap:8px;align-items:center}
@@ -81,9 +85,9 @@
 <div class="wrap">
   <header>
     <h1 id="appTitle">Nghe Truyện</h1>
-    <select id="bookSel" class="book hidden" aria-label="Chọn truyện"></select>
     <button class="icon-btn" id="btnSettings" aria-label="Cài đặt">⚙︎</button>
   </header>
+  <select id="bookSel" class="book booksel hidden" aria-label="Chọn truyện"></select>
 
   <div id="setupCard" class="card hidden">
     <h2>Bắt đầu</h2>
@@ -583,7 +587,19 @@ $('cfgReload').onclick = () => doLoad($('cfgMsg'));
 
 /* ---- Khởi động ---- */
 render();
-if (cfg.key && cfg.folder && !books.length) doLoad($('loadMsg'));
+if (cfg.key && cfg.folder){
+  if (!books.length) doLoad($('loadMsg'));
+  else {
+    // Tự kiểm tra Drive mỗi lần mở trang để nhận thư mục / file mới
+    const before = JSON.stringify(books.map(b => [b.id, b.name, b.files.length]));
+    loadLibrary().then(b => {
+      if (!b.length) return;
+      const after = JSON.stringify(b.map(x => [x.id, x.name, x.files.length]));
+      books = b; LS.set('nt_lib', books);
+      if (after !== before){ render(); toast('Đã cập nhật danh sách từ Google Drive'); }
+    }).catch(() => {});
+  }
+}
 if (!cfg.key) setTimeout(() => $('btnSettings').click(), 300);
 </script>
 </body>
